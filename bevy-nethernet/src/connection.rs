@@ -1,4 +1,4 @@
-use async_channel::{Receiver, Sender, TryRecvError};
+use bevy_platform::cell::SyncCell;
 use nethernet::connection::{Connection, ConnectionInput};
 use nethernet::protocol::Signal;
 use nethernet::sans::Sans;
@@ -10,9 +10,7 @@ use std::io::ErrorKind;
 use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
-const COMMAND_POLL_INTERVAL: Duration = Duration::from_millis(10);
-
-const MAX_IDLE: Duration = Duration::from_secs(1);
+const MAX_DATAGRAMS_PER_CALL: usize = 4096;
 
 const RTT_REPORT_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -23,91 +21,8 @@ pub(crate) enum ConnectionEvent {
     Failed,
 }
 
-enum Command<K> {
-    Add(K, Box<Connection>, String, Sender<()>),
-    Signal(K, Signal),
-    Send(K, Channel, Box<[u8]>),
-    Remove(K),
-}
-
-pub(crate) struct SessionPool<K> {
-    commands: Sender<Command<K>>,
-    events: Receiver<(K, ConnectionEvent)>,
-}
-
-impl<K> SessionPool<K>
-where
-    K: Eq + Hash + Clone + Send + 'static,
-{
-    pub(crate) fn new(socket: UdpSocket) -> Self {
-        let (command_tx, command_rx) = async_channel::unbounded();
-        let (event_tx, event_rx) = async_channel::unbounded();
-
-        std::thread::Builder::new()
-            .name("nethernet-session-pool".to_string())
-            .spawn(move || drive(socket, command_rx, event_tx))
-            .expect("failed to spawn the session pool's thread");
-
-        Self {
-            commands: command_tx,
-            events: event_rx,
-        }
-    }
-
-    pub(crate) fn add(&mut self, id: K, connection: Connection, local_ufrag: String) {
-        let (ack_tx, ack_rx) = async_channel::bounded(1);
-        let _ = self
-            .commands
-            .try_send(Command::Add(id, Box::new(connection), local_ufrag, ack_tx));
-        let _ = ack_rx.recv_blocking();
-    }
-
-    #[cfg(test)]
-    pub(crate) fn detached() -> (Self, impl Fn() -> Vec<K>) {
-        let (command_tx, command_rx) = async_channel::unbounded();
-        let (_, event_rx) = async_channel::unbounded();
-        let removed = move || {
-            std::iter::from_fn(|| command_rx.try_recv().ok())
-                .filter_map(|command| match command {
-                    Command::Remove(id) => Some(id),
-                    _ => None,
-                })
-                .collect()
-        };
-        (
-            Self {
-                commands: command_tx,
-                events: event_rx,
-            },
-            removed,
-        )
-    }
-
-    pub(crate) fn remove(&mut self, id: K) {
-        let _ = self.commands.try_send(Command::Remove(id));
-    }
-
-    pub(crate) fn signal(&mut self, id: K, signal: &Signal) {
-        let _ = self.commands.try_send(Command::Signal(id, signal.clone()));
-    }
-
-    pub(crate) fn send(&mut self, id: K, channel: Channel, data: Box<[u8]>) {
-        let _ = self.commands.try_send(Command::Send(id, channel, data));
-    }
-
-    pub(crate) fn drive(&mut self, events: &mut Vec<(K, ConnectionEvent)>) {
-        loop {
-            match self.events.try_recv() {
-                Ok(event) => events.push(event),
-                Err(TryRecvError::Empty) => return,
-                Err(TryRecvError::Closed) => return,
-            }
-        }
-    }
-}
-
 struct Entry {
-    connection: Connection,
+    connection: SyncCell<Connection>,
     local_ufrag: String,
     remote_addr: Option<SocketAddr>,
     wait: Instant,
@@ -115,129 +30,142 @@ struct Entry {
     rtt_reported_at: Option<Instant>,
 }
 
-fn drive<K: Eq + Hash + Clone>(
+pub(crate) struct SessionPool<K> {
     socket: UdpSocket,
-    commands: Receiver<Command<K>>,
-    events: Sender<(K, ConnectionEvent)>,
-) {
-    let mut buf = vec![0u8; 65536];
-    let mut entries: HashMap<K, Entry> = HashMap::new();
-    let mut router: Router<K> = Router::default();
+    buf: Box<[u8]>,
+    entries: HashMap<K, Entry>,
+    router: Router<K>,
+}
 
-    loop {
+impl<K> SessionPool<K>
+where
+    K: Eq + Hash + Clone,
+{
+    pub(crate) fn new(socket: UdpSocket) -> std::io::Result<Self> {
+        socket.set_nonblocking(true)?;
+        Ok(Self {
+            socket,
+            buf: vec![0u8; 65536].into_boxed_slice(),
+            entries: HashMap::new(),
+            router: Router::default(),
+        })
+    }
+
+    pub(crate) fn add(&mut self, id: K, connection: Connection, local_ufrag: String) {
+        self.router.register_ufrag(local_ufrag.clone(), id.clone());
+        self.entries.insert(
+            id,
+            Entry {
+                connection: SyncCell::new(connection),
+                local_ufrag,
+                remote_addr: None,
+                wait: Instant::now(),
+                reported_rtt: None,
+                rtt_reported_at: None,
+            },
+        );
+    }
+
+    pub(crate) fn remove(&mut self, id: K) {
+        if let Some(entry) = self.entries.remove(&id) {
+            self.router
+                .release(&id, &entry.local_ufrag, entry.remote_addr);
+        }
+    }
+
+    pub(crate) fn signal(&mut self, id: K, signal: &Signal) {
+        if let Some(entry) = self.entries.get_mut(&id)
+            && let Err(e) = entry
+                .connection
+                .get()
+                .handle(ConnectionInput::Signal(signal.clone(), Instant::now()))
+        {
+            tracing::debug!("signal handling error: {e}");
+        }
+    }
+
+    pub(crate) fn send(&mut self, id: K, channel: Channel, data: Box<[u8]>) {
+        if let Some(entry) = self.entries.get_mut(&id) {
+            let input = ConnectionInput::Send(channel, data.into(), Instant::now());
+            if let Err(e) = entry.connection.get().handle(input) {
+                tracing::debug!("send error: {e}");
+            }
+        }
+    }
+
+    pub(crate) fn next_timeout(&self) -> Option<Duration> {
         let now = Instant::now();
-        let next_wait = entries
+        self.entries
             .values()
             .map(|entry| entry.wait.saturating_duration_since(now))
             .min()
-            .unwrap_or(MAX_IDLE);
-        let timeout = next_wait
-            .min(COMMAND_POLL_INTERVAL)
-            .max(Duration::from_millis(1));
-        if socket.set_read_timeout(Some(timeout)).is_err() {
-            return;
-        }
+    }
 
-        match socket.recv_from(&mut buf) {
-            Ok((len, from)) => {
-                for id in router.route(from, &buf[..len]) {
-                    if let Some(entry) = entries.get_mut(&id) {
-                        let now = Instant::now();
-                        let input = ConnectionInput::Packet(buf[..len].into(), from, now);
-                        if let Err(e) = entry.connection.handle(input) {
-                            tracing::debug!("packet handling error: {e}");
-                        }
+    pub(crate) fn drive(&mut self, events: &mut Vec<(K, ConnectionEvent)>) {
+        self.receive();
+        self.advance(events);
+    }
+
+    fn receive(&mut self) {
+        for _ in 0..MAX_DATAGRAMS_PER_CALL {
+            let (len, from) = match self.socket.recv_from(&mut self.buf) {
+                Ok(received) => received,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => return,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    tracing::debug!("recv error: {e}");
+                    continue;
+                }
+            };
+            for id in self.router.route(from, &self.buf[..len]) {
+                if let Some(entry) = self.entries.get_mut(&id) {
+                    let input =
+                        ConnectionInput::Packet(self.buf[..len].into(), from, Instant::now());
+                    if let Err(e) = entry.connection.get().handle(input) {
+                        tracing::debug!("packet handling error: {e}");
                     }
                 }
             }
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
-            Err(e) => tracing::debug!("recv error: {e}"),
         }
+    }
 
-        loop {
-            match commands.try_recv() {
-                Ok(Command::Add(id, connection, local_ufrag, ack)) => {
-                    router.register_ufrag(local_ufrag.clone(), id.clone());
-                    entries.insert(
-                        id,
-                        Entry {
-                            connection: *connection,
-                            local_ufrag,
-                            remote_addr: None,
-                            wait: Instant::now(),
-                            reported_rtt: None,
-                            rtt_reported_at: None,
-                        },
-                    );
-                    let _ = ack.try_send(());
-                }
-                Ok(Command::Remove(id)) => {
-                    if let Some(entry) = entries.remove(&id) {
-                        router.release(&id, &entry.local_ufrag, entry.remote_addr);
-                    }
-                }
-                Ok(Command::Signal(id, signal)) => {
-                    if let Some(entry) = entries.get_mut(&id)
-                        && let Err(e) = entry
-                            .connection
-                            .handle(ConnectionInput::Signal(signal, now))
-                    {
-                        tracing::debug!("signal handling error: {e}");
-                    }
-                }
-                Ok(Command::Send(id, channel, data)) => {
-                    if let Some(entry) = entries.get_mut(&id) {
-                        let input = ConnectionInput::Send(channel, data.into(), now);
-                        if let Err(e) = entry.connection.handle(input) {
-                            tracing::debug!("send error: {e}");
-                        }
-                    }
-                }
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Closed) => return,
-            }
-        }
-
+    fn advance(&mut self, events: &mut Vec<(K, ConnectionEvent)>) {
         let now = Instant::now();
         let mut failed = Vec::new();
-        for (id, entry) in entries.iter_mut() {
-            if let Err(e) = entry.connection.handle(ConnectionInput::Timeout(now)) {
+        for (id, entry) in self.entries.iter_mut() {
+            if let Err(e) = entry.connection.get().handle(ConnectionInput::Timeout(now)) {
                 tracing::debug!("timeout handling error: {e}");
             }
 
             if entry.remote_addr.is_none()
-                && let Some(addr) = entry.connection.remote_addr()
+                && let Some(addr) = entry.connection.get().remote_addr()
             {
                 entry.remote_addr = Some(addr);
-                router.claim_addr(addr, id);
+                self.router.claim_addr(addr, id);
             }
 
-            while let Some(output) = entry.connection.poll() {
+            while let Some(output) = entry.connection.get().poll() {
                 match output {
                     SessionOutput::Send(data, to) => {
                         if entry.remote_addr.is_none() {
-                            router.note_sent(to, id);
+                            self.router.note_sent(to, id);
                         }
-                        let _ = socket.send_to(&data, to);
+                        let _ = self.socket.send_to(&data, to);
                     }
                     SessionOutput::Event(SessionEvent::Ready) => {
-                        let ready = ConnectionEvent::Ready(entry.connection.remote_addr());
-                        if events.try_send((id.clone(), ready)).is_err() {
-                            return;
-                        }
+                        let ready = ConnectionEvent::Ready(entry.connection.get().remote_addr());
+                        events.push((id.clone(), ready));
                     }
                     SessionOutput::Event(SessionEvent::Failed) => failed.push(id.clone()),
                     SessionOutput::Message(channel, data) => {
                         let message = ConnectionEvent::Message(channel, data.into_boxed_slice());
-                        if events.try_send((id.clone(), message)).is_err() {
-                            return;
-                        }
+                        events.push((id.clone(), message));
                     }
                     SessionOutput::Wait(wait) => entry.wait = now + wait,
                 }
             }
 
-            if let Some(rtt) = entry.connection.rtt()
+            if let Some(rtt) = entry.connection.get().rtt()
                 && entry.reported_rtt != Some(rtt)
                 && entry
                     .rtt_reported_at
@@ -245,22 +173,13 @@ fn drive<K: Eq + Hash + Clone>(
             {
                 entry.reported_rtt = Some(rtt);
                 entry.rtt_reported_at = Some(now);
-                if events
-                    .try_send((id.clone(), ConnectionEvent::Rtt(rtt)))
-                    .is_err()
-                {
-                    return;
-                }
+                events.push((id.clone(), ConnectionEvent::Rtt(rtt)));
             }
         }
 
         for id in failed {
-            if let Some(entry) = entries.remove(&id) {
-                router.release(&id, &entry.local_ufrag, entry.remote_addr);
-            }
-            if events.try_send((id, ConnectionEvent::Failed)).is_err() {
-                return;
-            }
+            self.remove(id.clone());
+            events.push((id, ConnectionEvent::Failed));
         }
     }
 }

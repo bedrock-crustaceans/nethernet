@@ -483,11 +483,12 @@ impl NetherHttpClient {
                         let mut connection = SyncCell::to_inner(connection);
                         let answer = Signal::answer(connection.connection_id(), body, server_url);
 
-                        if connection
+                        let pool = connection
                             .handle(ConnectionInput::Signal(answer, now))
                             .is_ok()
-                        {
-                            let mut pool = SessionPool::new(session_socket);
+                            .then(|| SessionPool::new(session_socket).ok())
+                            .flatten();
+                        if let Some(mut pool) = pool {
                             pool.add((), connection, local_ufrag);
                             self.pool = Some(pool);
                             self.connected = true;

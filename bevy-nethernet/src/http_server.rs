@@ -3,7 +3,7 @@ use crate::connection::{ConnectionEvent, SessionPool};
 use crate::http_stream::{Drain, HttpStream, ServerTls, Shutdown};
 use crate::http_wire;
 use crate::pending::{PendingLimits, admits_offer};
-use crate::server::NetherSessionId;
+use crate::server::{NetherSessionId, deliver};
 use crate::socket::bind_media;
 use crate::tcp_wire::Inbound;
 use bevy_app::prelude::*;
@@ -89,6 +89,7 @@ struct SessionEntry {
     remote_addr: Option<SocketAddr>,
     rtt: Option<Duration>,
     player: Option<Arc<PlayerInfo>>,
+    held: Vec<(Channel, Box<[u8]>)>,
     host: Option<String>,
 }
 
@@ -97,6 +98,7 @@ pub struct NetherHttpServer {
     listener: TcpListener,
     signaler: HttpSignaler,
     pool: SessionPool<NetherSessionId>,
+    signaler_due: Option<Instant>,
     session_local_addr: SocketAddr,
     advertised_addrs: Vec<IpAddr>,
     identity: Option<ServerIdentity>,
@@ -140,7 +142,8 @@ impl NetherHttpServer {
         Ok(Self {
             listener,
             signaler: HttpSignaler::new(config),
-            pool: SessionPool::new(session_socket),
+            pool: SessionPool::new(session_socket)?,
+            signaler_due: None,
             session_local_addr,
             advertised_addrs: advertised,
             identity: None,
@@ -299,7 +302,9 @@ impl NetherHttpServer {
             self.handle_output(output, now);
         }
 
-        self.drive_sessions();
+        let mut events = Vec::new();
+        self.pool.drive(&mut events);
+        self.apply_events(events);
 
         let idle_timeout = self.idle_timeout;
         let idle: Vec<u64> = self
@@ -313,9 +318,39 @@ impl NetherHttpServer {
             let _ = self.signaler.handle(HttpSignalerInput::Closed(id));
         }
         let establish = self.timeouts.establish();
-        self.sessions.retain(|_, entry| {
-            entry.ready || now.saturating_duration_since(entry.created) < establish
+        let mut expired = Vec::new();
+        self.sessions.retain(|id, entry| {
+            let keep = entry.ready || now.saturating_duration_since(entry.created) < establish;
+            if !keep {
+                expired.push(id.clone());
+            }
+            keep
         });
+        for id in expired {
+            self.pool.remove(id);
+        }
+    }
+
+    pub fn next_timeout(&self) -> Option<Duration> {
+        let now = Instant::now();
+        let establish = self.timeouts.establish();
+        let establishing = self
+            .sessions
+            .values()
+            .filter(|entry| !entry.ready)
+            .map(|entry| (entry.created + establish).saturating_duration_since(now));
+        let idle = self
+            .connections
+            .values()
+            .map(|conn| (conn.last_active + self.idle_timeout).saturating_duration_since(now));
+        let signaler = self
+            .signaler_due
+            .map(|due| due.saturating_duration_since(now));
+        establishing
+            .chain(idle)
+            .chain(signaler)
+            .chain(self.pool.next_timeout())
+            .min()
     }
 
     fn accept(&mut self, now: Instant) {
@@ -472,7 +507,7 @@ impl NetherHttpServer {
                 }
             }
             HttpSignalerOutput::Offer(offer) => self.handle_offer(*offer, now),
-            HttpSignalerOutput::Wait(_) => {}
+            HttpSignalerOutput::Wait(wait) => self.signaler_due = Some(now + wait),
         }
     }
 
@@ -565,6 +600,7 @@ impl NetherHttpServer {
                         rtt: None,
                         player: player.map(Arc::new).or(signaled_player),
                         host: offer.host,
+                        held: Vec::new(),
                     },
                 );
             }
@@ -578,10 +614,7 @@ impl NetherHttpServer {
         }
     }
 
-    fn drive_sessions(&mut self) {
-        let mut events = Vec::new();
-        self.pool.drive(&mut events);
-
+    fn apply_events(&mut self, events: Vec<(NetherSessionId, ConnectionEvent)>) {
         let mut failed = Vec::new();
         for (id, event) in events {
             let Some(entry) = self.sessions.get_mut(&id) else {
@@ -592,16 +625,29 @@ impl NetherHttpServer {
                     entry.ready = true;
                     entry.remote_addr = addr;
                     self.events
-                        .push_back(NetherHttpServerEvent::SessionConnected(id));
+                        .push_back(NetherHttpServerEvent::SessionConnected(id.clone()));
+                    for (channel, data) in std::mem::take(&mut entry.held) {
+                        deliver(
+                            &mut self.received,
+                            &mut self.received_unreliable,
+                            id.clone(),
+                            channel,
+                            data,
+                        );
+                    }
                 }
                 ConnectionEvent::Ready(_) => {}
                 ConnectionEvent::Rtt(rtt) => entry.rtt = Some(rtt),
-                ConnectionEvent::Message(Channel::Reliable, data) => {
-                    self.received.push_back((id, data))
+                ConnectionEvent::Message(channel, data) if !entry.ready => {
+                    entry.held.push((channel, data))
                 }
-                ConnectionEvent::Message(Channel::Unreliable, data) => {
-                    self.received_unreliable.push_back((id, data))
-                }
+                ConnectionEvent::Message(channel, data) => deliver(
+                    &mut self.received,
+                    &mut self.received_unreliable,
+                    id,
+                    channel,
+                    data,
+                ),
                 ConnectionEvent::Failed => failed.push(id),
             }
         }
@@ -609,5 +655,60 @@ impl NetherHttpServer {
         for id in failed {
             self.disconnect(&id);
         }
+    }
+}
+
+#[cfg(test)]
+mod held_message_tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn messages_before_both_channels_open_arrive_after_the_session_connects() {
+        let mut server =
+            NetherHttpServer::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), |_| {}).unwrap();
+        let id = NetherSessionId {
+            network_id: "1".to_string(),
+            connection_id: 7,
+        };
+        server.sessions.insert(
+            id.clone(),
+            SessionEntry {
+                ready: false,
+                created: Instant::now(),
+                remote_addr: None,
+                rtt: None,
+                player: None,
+                host: None,
+                held: Vec::new(),
+            },
+        );
+
+        server.apply_events(vec![(
+            id.clone(),
+            ConnectionEvent::Message(Channel::Reliable, Box::from(*b"first")),
+        )]);
+        assert!(server.recv().is_none());
+        assert!(server.next_event().is_none());
+
+        server.apply_events(vec![
+            (id.clone(), ConnectionEvent::Ready(None)),
+            (
+                id.clone(),
+                ConnectionEvent::Message(Channel::Reliable, Box::from(*b"second")),
+            ),
+        ]);
+
+        assert!(
+            matches!(server.next_event(), Some(NetherHttpServerEvent::SessionConnected(connected)) if connected == id)
+        );
+        assert_eq!(
+            server.recv().map(|(_, data)| data),
+            Some(Box::from(*b"first"))
+        );
+        assert_eq!(
+            server.recv().map(|(_, data)| data),
+            Some(Box::from(*b"second"))
+        );
     }
 }

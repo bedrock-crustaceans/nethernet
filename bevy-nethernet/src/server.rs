@@ -68,6 +68,7 @@ struct SessionEntry {
     remote_addr: Option<SocketAddr>,
     rtt: Option<Duration>,
     player: Option<Arc<PlayerInfo>>,
+    held: Vec<(Channel, Box<[u8]>)>,
 }
 
 #[derive(Resource)]
@@ -75,6 +76,7 @@ pub struct NetherServer {
     signaler: LanSignaler,
     socket: UdpSocket,
     pool: SessionPool<NetherSessionId>,
+    signaler_due: Option<Instant>,
     session_local_addr: SocketAddr,
     advertised_addrs: Vec<IpAddr>,
     identity: Option<ServerIdentity>,
@@ -112,7 +114,8 @@ impl NetherServer {
         Ok(Self {
             signaler: LanSignaler::new(network_id, config),
             socket,
-            pool: SessionPool::new(session_socket),
+            pool: SessionPool::new(session_socket)?,
+            signaler_due: None,
             session_local_addr,
             advertised_addrs: advertised,
             identity: None,
@@ -251,13 +254,39 @@ impl NetherServer {
                     let _ = send_discovery(&self.socket, &buf, addr);
                 }
                 LanSignalerOutput::Signal(signal) => self.handle_signal(signal, now),
-                LanSignalerOutput::ServerDiscovered(..) | LanSignalerOutput::Wait(_) => {}
+                LanSignalerOutput::Wait(wait) => self.signaler_due = Some(now + wait),
+                LanSignalerOutput::ServerDiscovered(..) => {}
             }
         }
 
         let mut events = Vec::new();
         self.pool.drive(&mut events);
+        self.apply_events(events);
 
+        let expired = expired_unestablished(&mut self.sessions, self.timeouts.establish(), now);
+        for id in expired {
+            self.pool.remove(id);
+        }
+    }
+
+    pub fn next_timeout(&self) -> Option<Duration> {
+        let now = Instant::now();
+        let establish = self.timeouts.establish();
+        let deadlines = self
+            .sessions
+            .values()
+            .filter(|entry| !entry.ready)
+            .map(|entry| (entry.created + establish).saturating_duration_since(now));
+        let signaler = self
+            .signaler_due
+            .map(|due| due.saturating_duration_since(now));
+        deadlines
+            .chain(signaler)
+            .chain(self.pool.next_timeout())
+            .min()
+    }
+
+    fn apply_events(&mut self, events: Vec<(NetherSessionId, ConnectionEvent)>) {
         let mut failed = Vec::new();
         for (id, event) in events {
             let Some(entry) = self.sessions.get_mut(&id) else {
@@ -268,16 +297,29 @@ impl NetherServer {
                     entry.ready = true;
                     entry.remote_addr = addr;
                     self.events
-                        .push_back(NetherServerEvent::SessionConnected(id));
+                        .push_back(NetherServerEvent::SessionConnected(id.clone()));
+                    for (channel, data) in std::mem::take(&mut entry.held) {
+                        deliver(
+                            &mut self.received,
+                            &mut self.received_unreliable,
+                            id.clone(),
+                            channel,
+                            data,
+                        );
+                    }
                 }
                 ConnectionEvent::Ready(_) => {}
                 ConnectionEvent::Rtt(rtt) => entry.rtt = Some(rtt),
-                ConnectionEvent::Message(Channel::Reliable, data) => {
-                    self.received.push_back((id, data))
+                ConnectionEvent::Message(channel, data) if !entry.ready => {
+                    entry.held.push((channel, data))
                 }
-                ConnectionEvent::Message(Channel::Unreliable, data) => {
-                    self.received_unreliable.push_back((id, data))
-                }
+                ConnectionEvent::Message(channel, data) => deliver(
+                    &mut self.received,
+                    &mut self.received_unreliable,
+                    id,
+                    channel,
+                    data,
+                ),
                 ConnectionEvent::Failed => failed.push(id),
             }
         }
@@ -285,13 +327,6 @@ impl NetherServer {
         for id in failed {
             self.disconnect(&id);
         }
-
-        expire_unestablished(
-            &mut self.sessions,
-            &mut self.pool,
-            self.timeouts.establish(),
-            now,
-        );
     }
 
     fn handle_signal(&mut self, signal: Signal, now: Instant) {
@@ -388,24 +423,39 @@ impl NetherServer {
                 remote_addr: None,
                 rtt: None,
                 player: player.map(Arc::new),
+                held: Vec::new(),
             },
         );
     }
 }
 
-fn expire_unestablished(
+fn expired_unestablished(
     sessions: &mut HashMap<NetherSessionId, SessionEntry>,
-    pool: &mut SessionPool<NetherSessionId>,
     establish: Duration,
     now: Instant,
-) {
+) -> Vec<NetherSessionId> {
+    let mut expired = Vec::new();
     sessions.retain(|id, entry| {
         let keep = entry.ready || now.saturating_duration_since(entry.created) < establish;
         if !keep {
-            pool.remove(id.clone());
+            expired.push(id.clone());
         }
         keep
     });
+    expired
+}
+
+pub(crate) fn deliver(
+    reliable: &mut VecDeque<(NetherSessionId, Box<[u8]>)>,
+    unreliable: &mut VecDeque<(NetherSessionId, Box<[u8]>)>,
+    id: NetherSessionId,
+    channel: Channel,
+    data: Box<[u8]>,
+) {
+    match channel {
+        Channel::Reliable => reliable.push_back((id, data)),
+        Channel::Unreliable => unreliable.push_back((id, data)),
+    }
 }
 
 #[cfg(test)]
@@ -419,6 +469,7 @@ mod expiry_tests {
             remote_addr: None,
             rtt: None,
             player: None,
+            held: Vec::new(),
         }
     }
 
@@ -430,18 +481,17 @@ mod expiry_tests {
     }
 
     #[test]
-    fn unestablished_sessions_past_the_deadline_leave_the_pool() {
+    fn unestablished_sessions_past_the_deadline_expire() {
         let now = Instant::now();
         let establish = Duration::from_secs(5);
-        let (mut pool, removed) = SessionPool::detached();
         let mut sessions = HashMap::new();
         sessions.insert(id(1), entry(false, now - Duration::from_secs(10)));
         sessions.insert(id(2), entry(true, now - Duration::from_secs(10)));
         sessions.insert(id(3), entry(false, now));
 
-        expire_unestablished(&mut sessions, &mut pool, establish, now);
+        let expired = expired_unestablished(&mut sessions, establish, now);
 
-        assert_eq!(removed(), vec![id(1)]);
+        assert_eq!(expired, vec![id(1)]);
         assert!(!sessions.contains_key(&id(1)));
         assert_eq!(sessions.len(), 2);
     }

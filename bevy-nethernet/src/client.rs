@@ -106,7 +106,7 @@ impl NetherClient {
         Ok(Self {
             signaler: LanSignaler::new(network_id, config),
             socket,
-            pool: SessionPool::new(session_socket),
+            pool: SessionPool::new(session_socket)?,
             session_local_addr,
             advertised_addrs: advertised,
             connected: false,
