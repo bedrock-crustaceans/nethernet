@@ -1,5 +1,5 @@
 //! One UDP socket serving every session of a server, each datagram routed to the session it belongs to.
-use super::advertisable_addresses;
+use super::advertised_media;
 use nethernet::util::stun;
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -29,26 +29,13 @@ struct State {
 }
 
 impl SharedSocket {
-    /// An unspecified bind address is advertised as `advertised_ip` on the bound port.
-    pub(crate) async fn bind(addr: SocketAddr, advertised_ip: IpAddr) -> io::Result<Self> {
+    pub(crate) async fn bind(addr: SocketAddr, advertised_ip: Option<IpAddr>) -> io::Result<Self> {
         let socket = Arc::new(UdpSocket::bind(addr).await?);
-        let bound = socket.local_addr()?;
-        let (advertised, advertised_ips) = if bound.ip().is_unspecified() {
-            (
-                SocketAddr::new(advertised_ip, bound.port()),
-                advertisable_addresses(advertised_ip),
-            )
-        } else {
-            (bound, Vec::new())
-        };
+        let (advertised, advertised_ips) = advertised_media(socket.local_addr()?, advertised_ip);
         tracing::debug!(
             "NetherNet shared media socket on port {}, advertising {:?}",
             advertised.port(),
-            if advertised_ips.is_empty() {
-                vec![advertised.ip()]
-            } else {
-                advertised_ips.clone()
-            }
+            advertised_ips
         );
         let state = Arc::new(Mutex::new(State::default()));
         let task = tokio::spawn(Self::dispatch(socket.clone(), state.clone()));
@@ -332,5 +319,26 @@ mod tests {
                 .is_empty()
         );
         assert!(router.route(addr(2), &binding_request("x:y")).is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_advertised_ip_is_the_only_address_answers_name() {
+        let public: IpAddr = "203.0.113.7".parse().unwrap();
+        let shared = SharedSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)), Some(public))
+            .await
+            .unwrap();
+        let port = shared.socket.local_addr().unwrap().port();
+
+        assert_eq!(shared.advertised_addr(), SocketAddr::new(public, port));
+        assert_eq!(shared.advertised_ips(), [public]);
+    }
+
+    #[tokio::test]
+    async fn a_specific_bind_address_is_answered_as_bound() {
+        let shared = SharedSocket::bind(addr(0), None).await.unwrap();
+        let bound = shared.socket.local_addr().unwrap();
+
+        assert_eq!(shared.advertised_addr(), bound);
+        assert_eq!(shared.advertised_ips(), [bound.ip()]);
     }
 }

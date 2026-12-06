@@ -1,6 +1,6 @@
 //! LAN client: discovers servers by UDP broadcast and connects to one by network id.
 use crate::connection::{ConnectionEvent, SessionPool};
-use crate::socket::{bind_media, recv_discovery};
+use crate::socket::{MediaConfig, bind_media, recv_discovery};
 use bevy_app::prelude::*;
 use bevy_ecs::prelude::*;
 use nethernet::connection::{Connection, IceMode, Timeouts};
@@ -99,7 +99,7 @@ impl NetherClient {
         socket.set_nonblocking(true)?;
         socket.set_broadcast(true)?;
 
-        let media = bind_media()?;
+        let media = bind_media(MediaConfig::default())?;
         let (session_socket, session_local_addr, advertised) =
             (media.socket, media.local_addr, media.advertised);
 

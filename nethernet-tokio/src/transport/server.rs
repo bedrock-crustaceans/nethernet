@@ -5,13 +5,13 @@ use crate::session::{AcceptedSession, Command, Session, SessionSocket};
 use crate::signaling::ServerSignaling;
 use crate::transport::pending::PendingOffers;
 use crate::transport::shared::SharedSocket;
-use crate::transport::{ConnectionConfig, advertisable_addresses, local_bind_addr};
+use crate::transport::{ConnectionConfig, advertised_media};
 use futures::{Stream, StreamExt};
 use nethernet::admission::OfferPolicy;
 use nethernet::connection::IceMode;
 use nethernet::identity::TokenTrust;
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::Ipv4Addr;
 use std::pin::Pin;
 use std::sync::{Arc, PoisonError, RwLock};
 use std::task::{Context, Poll};
@@ -71,7 +71,7 @@ impl NetherServer {
         let local_addr = Addr::network(signaling.network_id());
         let shared = match config.media_addr {
             Some(addr) => Some(Arc::new(
-                SharedSocket::bind(addr, local_bind_addr().ip()).await?,
+                SharedSocket::bind(addr, config.advertised_ip).await?,
             )),
             None => None,
         };
@@ -259,13 +259,9 @@ impl NetherServer {
                 let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
                     .await
                     .map_err(peer_connection_failed)?;
-                let port = socket.local_addr().map_err(peer_connection_failed)?.port();
-                let primary = local_bind_addr().ip();
-                (
-                    SocketAddr::new(primary, port),
-                    advertisable_addresses(primary),
-                    Some(Arc::new(socket)),
-                )
+                let bound = socket.local_addr().map_err(peer_connection_failed)?;
+                let (bound_addr, advertised) = advertised_media(bound, config.advertised_ip);
+                (bound_addr, advertised, Some(Arc::new(socket)))
             }
         };
 

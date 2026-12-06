@@ -2,7 +2,7 @@
 use crate::connection::{ConnectionEvent, SessionPool};
 use crate::http_stream::{ClientTls, Drain, HttpStream};
 use crate::http_wire;
-use crate::socket::bind_media;
+use crate::socket::{MediaConfig, bind_media};
 use crate::tcp_wire::Inbound;
 use bevy_app::prelude::*;
 use bevy_ecs::prelude::*;
@@ -362,7 +362,7 @@ impl NetherHttpClient {
         let server_url = self.server_url.clone();
         let (target, addr) = Self::resolve(&server_url)?;
 
-        let media = bind_media()?;
+        let media = bind_media(MediaConfig::default())?;
         let (session_socket, local_addr) = (media.socket, media.local_addr);
         let (mut session, description) =
             Session::with_advertised(local_addr, &media.advertised, true, Instant::now())

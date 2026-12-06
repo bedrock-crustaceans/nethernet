@@ -123,6 +123,63 @@ fn a_connected_session_reports_its_address_and_round_trip_time() {
     );
 }
 
+#[test]
+fn a_client_connects_through_a_configured_media_socket() {
+    let media_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, free_udp_port()));
+    let mut server = NetherHttpServer::bind_with(
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        MediaConfig {
+            media_addr: Some(media_addr),
+            advertised_ip: None,
+        },
+        |config| config.token_trust = None,
+    )
+    .unwrap();
+    server.set_identity(server_identity());
+    assert_eq!(server.media_addr().unwrap(), media_addr);
+    let server_url = format!("http://{}", server.local_addr().unwrap());
+
+    let mut client = NetherHttpClient::new();
+    client.connect("5678".to_string(), server_url).unwrap();
+
+    assert!(spin(Instant::now() + Duration::from_secs(10), || {
+        server.update();
+        client.update();
+        client.is_connected() && server.sessions().next().is_some()
+    }));
+}
+
+#[test]
+fn an_answer_advertises_only_the_configured_ip_on_the_media_port() {
+    let mut server = NetherHttpServer::bind_with(
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        MediaConfig {
+            media_addr: Some(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))),
+            advertised_ip: Some("203.0.113.7".parse().unwrap()),
+        },
+        |_| {},
+    )
+    .unwrap();
+    server.set_identity(server_identity());
+    let port = server.media_addr().unwrap().port();
+
+    let (_, replies) = join_through_relay(&mut server);
+
+    assert!(
+        replies.contains(&format!("203.0.113.7 {port} typ host")),
+        "{replies}"
+    );
+    assert_eq!(replies.matches("typ host").count(), 1, "{replies}");
+}
+
+fn free_udp_port() -> u16 {
+    std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
 fn server_identity() -> ServerIdentity {
     ServerIdentity::generate("server", std::time::SystemTime::now()).unwrap()
 }

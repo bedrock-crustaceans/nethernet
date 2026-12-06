@@ -37,14 +37,33 @@ pub(crate) fn advertisable_addresses(primary: IpAddr) -> Vec<IpAddr> {
     found
 }
 
-pub(crate) fn bind_media() -> std::io::Result<ServerMedia> {
-    let primary = local_bind_addr().ip();
-    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
-    let port = socket.local_addr()?.port();
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MediaConfig {
+    pub media_addr: Option<SocketAddr>,
+    pub advertised_ip: Option<IpAddr>,
+}
+
+pub(crate) fn bind_media(config: MediaConfig) -> std::io::Result<ServerMedia> {
+    let addr = config
+        .media_addr
+        .unwrap_or(SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0));
+    let socket = UdpSocket::bind(addr)?;
+    let bound = socket.local_addr()?;
+    let (local_addr, advertised) = match config.advertised_ip {
+        Some(ip) => (SocketAddr::new(ip, bound.port()), vec![ip]),
+        None if bound.ip().is_unspecified() => {
+            let primary = local_bind_addr().ip();
+            (
+                SocketAddr::new(primary, bound.port()),
+                advertisable_addresses(primary),
+            )
+        }
+        None => (bound, vec![bound.ip()]),
+    };
     Ok(ServerMedia {
         socket,
-        local_addr: SocketAddr::new(primary, port),
-        advertised: advertisable_addresses(primary),
+        local_addr,
+        advertised,
     })
 }
 
@@ -178,12 +197,39 @@ mod advertise_tests {
 
     #[test]
     fn server_media_binds_every_interface_on_the_announced_port() {
-        let media = bind_media().unwrap();
+        let media = bind_media(MediaConfig::default()).unwrap();
         assert!(media.socket.local_addr().unwrap().ip().is_unspecified());
         assert_eq!(
             media.socket.local_addr().unwrap().port(),
             media.local_addr.port()
         );
         assert_eq!(media.advertised[0], media.local_addr.ip());
+    }
+
+    #[test]
+    fn server_media_binds_the_configured_address_and_announces_it() {
+        let media = bind_media(MediaConfig {
+            media_addr: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+            advertised_ip: None,
+        })
+        .unwrap();
+        let bound = media.socket.local_addr().unwrap();
+        assert_eq!(bound.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert_eq!(media.local_addr, bound);
+        assert_eq!(media.advertised, vec![bound.ip()]);
+    }
+
+    #[test]
+    fn an_advertised_ip_replaces_the_interface_addresses() {
+        let public: IpAddr = "203.0.113.7".parse().unwrap();
+        let media = bind_media(MediaConfig {
+            media_addr: None,
+            advertised_ip: Some(public),
+        })
+        .unwrap();
+        let bound = media.socket.local_addr().unwrap();
+        assert!(bound.ip().is_unspecified());
+        assert_eq!(media.local_addr, SocketAddr::new(public, bound.port()));
+        assert_eq!(media.advertised, vec![public]);
     }
 }

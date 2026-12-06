@@ -291,6 +291,42 @@ mod admission {
     }
 
     #[test]
+    fn candidates_advertise_only_the_configured_ip_on_the_media_port() {
+        let mut server = NetherServer::new_with(
+            SERVER_NETWORK,
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            MediaConfig {
+                media_addr: Some(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))),
+                advertised_ip: Some("203.0.113.7".parse().unwrap()),
+            },
+            |_| {},
+        )
+        .unwrap();
+        server.set_server_data(ServerData::new("Test Server".into(), "World".into()));
+        let port = server.media_addr().unwrap().port();
+        let mut peer = OfferingPeer::aimed_at(&mut server);
+
+        peer.offer();
+        let mut candidates = Vec::new();
+        spin(Instant::now() + Duration::from_secs(2), || {
+            candidates.extend(
+                peer.pump(&mut server)
+                    .into_iter()
+                    .filter(|signal| signal.signal_type == SignalType::Candidate)
+                    .map(|signal| signal.data),
+            );
+            false
+        });
+
+        candidates.dedup();
+        assert_eq!(candidates.len(), 1, "{candidates:?}");
+        assert!(
+            candidates[0].contains(&format!("203.0.113.7 {port} typ host")),
+            "{candidates:?}"
+        );
+    }
+
+    #[test]
     fn an_unsigned_offer_is_refused_under_trust() {
         let mut server = loopback_server();
         server.set_token_trust(Some(TokenTrust::Any));

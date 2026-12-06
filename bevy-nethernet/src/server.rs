@@ -1,7 +1,9 @@
 //! LAN server: UDP discovery and signaling with sessions polled once per frame.
 use crate::connection::{ConnectionEvent, SessionPool};
 use crate::pending::{PendingLimits, admits_offer};
-use crate::socket::{bind_discovery_socket, bind_media, recv_discovery, send_discovery};
+use crate::socket::{
+    MediaConfig, bind_discovery_socket, bind_media, recv_discovery, send_discovery,
+};
 use bevy_app::prelude::*;
 use bevy_ecs::prelude::*;
 use nethernet::connection::{IceMode, Timeouts};
@@ -97,12 +99,24 @@ impl NetherServer {
     where
         T: FnOnce(&mut LanSignalerConfig),
     {
+        Self::new_with(network_id, bind_addr, MediaConfig::default(), conf)
+    }
+
+    pub fn new_with<T>(
+        network_id: u64,
+        bind_addr: SocketAddr,
+        media: MediaConfig,
+        conf: T,
+    ) -> std::io::Result<Self>
+    where
+        T: FnOnce(&mut LanSignalerConfig),
+    {
         let mut config = LanSignalerConfig::default();
         conf(&mut config);
 
         let socket = bind_discovery_socket(bind_addr)?;
 
-        let media = bind_media()?;
+        let media = bind_media(media)?;
         let (session_socket, session_local_addr, advertised) =
             (media.socket, media.local_addr, media.advertised);
         tracing::debug!(
@@ -133,6 +147,10 @@ impl NetherServer {
 
     pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
         self.socket.local_addr()
+    }
+
+    pub fn media_addr(&self) -> std::io::Result<SocketAddr> {
+        self.pool.local_addr()
     }
 
     pub fn set_identity(&mut self, identity: ServerIdentity) {

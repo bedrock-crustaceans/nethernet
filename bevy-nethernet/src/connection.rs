@@ -51,6 +51,10 @@ where
         })
     }
 
+    pub(crate) fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.socket.local_addr()
+    }
+
     pub(crate) fn add(&mut self, id: K, connection: Connection, local_ufrag: String) {
         self.router.register_ufrag(local_ufrag.clone(), id.clone());
         self.entries.insert(

@@ -24,6 +24,7 @@ pub mod prelude {
     pub use crate::server::{
         NetherServer, NetherServerEvent, NetherServerPlugin, NetherServerSet, NetherSessionId,
     };
+    pub use crate::socket::MediaConfig;
     pub use nethernet::prelude::{
         HttpSignalerConfig, LanSignalerConfig, ServerData, ServerIdentity,
     };

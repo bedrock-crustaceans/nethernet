@@ -3,6 +3,7 @@ use nethernet_tokio::signaling::http::{HttpServerConfig, HttpSignaling, HttpSign
 use nethernet_tokio::{
     AcceptedSession, ConnectionConfig, NetherClient, NetherError, NetherServer, ServerData,
 };
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -155,6 +156,42 @@ async fn sessions_sharing_one_media_socket_each_receive_their_own_messages() {
             .unwrap();
         assert_eq!(echoed, Some(message));
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_reaches_the_media_socket_through_the_advertised_ip() {
+    let signaling = HttpSignalingServer::bind("127.0.0.1:0".parse().unwrap(), server_config())
+        .await
+        .unwrap();
+    let url = format!("http://{}", signaling.local_addr());
+    let media = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = media.local_addr().unwrap().port();
+    drop(media);
+    let mut listener = NetherServer::bind_with(
+        signaling,
+        ConnectionConfig {
+            media_addr: Some(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port))),
+            advertised_ip: Some(Ipv4Addr::LOCALHOST.into()),
+            ..server_connection_config()
+        },
+    )
+    .await
+    .unwrap();
+    tokio::spawn(async move { while listener.accept().await.is_ok() {} });
+
+    let signaling = HttpSignaling::new(NETWORK_ID.to_string()).unwrap();
+    let stream = tokio::time::timeout(
+        Duration::from_secs(20),
+        NetherClient::connect_with(signaling, url, client_config()),
+    )
+    .await
+    .expect("negotiation timed out")
+    .expect("failed to connect");
+
+    assert_eq!(
+        stream.remote_addr().await.socket_addr,
+        Some(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

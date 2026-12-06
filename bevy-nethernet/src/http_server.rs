@@ -4,7 +4,7 @@ use crate::http_stream::{Drain, HttpStream, ServerTls, Shutdown};
 use crate::http_wire;
 use crate::pending::{PendingLimits, admits_offer};
 use crate::server::{NetherSessionId, deliver};
-use crate::socket::bind_media;
+use crate::socket::{MediaConfig, bind_media};
 use crate::tcp_wire::Inbound;
 use bevy_app::prelude::*;
 use bevy_ecs::prelude::*;
@@ -124,13 +124,20 @@ impl NetherHttpServer {
     where
         T: FnOnce(&mut HttpSignalerConfig),
     {
+        Self::bind_with(bind_addr, MediaConfig::default(), conf)
+    }
+
+    pub fn bind_with<T>(bind_addr: SocketAddr, media: MediaConfig, conf: T) -> std::io::Result<Self>
+    where
+        T: FnOnce(&mut HttpSignalerConfig),
+    {
         let mut config = HttpSignalerConfig::default();
         conf(&mut config);
 
         let listener = TcpListener::bind(bind_addr)?;
         listener.set_nonblocking(true)?;
 
-        let media = bind_media()?;
+        let media = bind_media(media)?;
         let (session_socket, session_local_addr, advertised) =
             (media.socket, media.local_addr, media.advertised);
         tracing::debug!(
@@ -166,6 +173,10 @@ impl NetherHttpServer {
 
     pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
         self.listener.local_addr()
+    }
+
+    pub fn media_addr(&self) -> std::io::Result<SocketAddr> {
+        self.pool.local_addr()
     }
 
     /// Time without traffic before a TCP connection is dropped; defaults to 30 seconds.

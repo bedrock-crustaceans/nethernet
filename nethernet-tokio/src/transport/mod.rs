@@ -40,6 +40,23 @@ pub(crate) fn advertisable_addresses(primary: IpAddr) -> Vec<IpAddr> {
     found
 }
 
+pub(crate) fn advertised_media(
+    bound: SocketAddr,
+    advertised_ip: Option<IpAddr>,
+) -> (SocketAddr, Vec<IpAddr>) {
+    match advertised_ip {
+        Some(ip) => (SocketAddr::new(ip, bound.port()), vec![ip]),
+        None if bound.ip().is_unspecified() => {
+            let primary = local_bind_addr().ip();
+            (
+                SocketAddr::new(primary, bound.port()),
+                advertisable_addresses(primary),
+            )
+        }
+        None => (bound, vec![bound.ip()]),
+    }
+}
+
 use tokio_util::sync::CancellationToken;
 
 /// Settings shared by NetherClient::connect_with and NetherServer::bind_with.
@@ -79,6 +96,8 @@ pub struct ConnectionConfig {
     /// Server only, NetherClient ignores it: one UDP socket bound here serves every session, and
     /// `0.0.0.0:0` gives one shared random port. None binds an ephemeral socket per session.
     pub media_addr: Option<SocketAddr>,
+
+    pub advertised_ip: Option<IpAddr>,
 }
 
 impl Default for ConnectionConfig {
@@ -95,6 +114,7 @@ impl Default for ConnectionConfig {
             max_pending: DEFAULT_MAX_PENDING,
             max_pending_per_network_id: DEFAULT_MAX_PENDING_PER_NETWORK_ID,
             media_addr: None,
+            advertised_ip: None,
         }
     }
 }
@@ -115,6 +135,7 @@ impl fmt::Debug for ConnectionConfig {
                 &self.max_pending_per_network_id,
             )
             .field("media_addr", &self.media_addr)
+            .field("advertised_ip", &self.advertised_ip)
             .finish()
     }
 }
