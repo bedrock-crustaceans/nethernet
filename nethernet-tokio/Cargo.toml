@@ -3,13 +3,19 @@ name = "nethernet-tokio"
 version = "0.1.0"
 edition = "2024"
 readme = "../README.md"
+license = "Apache-2.0"
+authors = ["OmniacDev"]
+description = "Tokio NetherNet client and server, built on a sans-io core"
+repository = "https://github.com/bedrock-crustaceans/nethernet"
+keywords = ["nethernet", "webrtc", "networking", "tokio", "gamedev"]
+categories = ["network-programming", "game-development", "asynchronous"]
 
 [dependencies]
-nethernet.workspace = true
+nethernet = { path = "../nethernet", version = "0.1.0" }
 tokio.workspace = true
 tokio-util.workspace = true
 socket2 = "0.6.5"
-if-addrs = "0.15.0"
+if-addrs = "0.16.0"
 tracing.workspace = true
 bytes.workspace = true
 thiserror.workspace = true

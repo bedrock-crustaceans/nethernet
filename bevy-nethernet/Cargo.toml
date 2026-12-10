@@ -2,17 +2,24 @@
 name = "bevy-nethernet"
 version = "0.1.0"
 edition = "2024"
+readme = "../README.md"
+license = "Apache-2.0"
+authors = ["OmniacDev"]
+description = "NetherNet client and server plugins for Bevy, built on a sans-io core"
+repository = "https://github.com/bedrock-crustaceans/nethernet"
+keywords = ["bevy", "nethernet", "webrtc", "networking", "gamedev"]
+categories = ["game-development", "network-programming"]
 
 [dependencies]
 bevy_app = { version = "0.20.0", default-features = false }
 bevy_ecs = { version = "0.20.0", default-features = false, features = ["std"] }
 bevy_platform = { version = "0.20.0", default-features = false }
-nethernet = { path = "../nethernet" }
+nethernet = { path = "../nethernet", version = "0.1.0" }
 tracing = "0.1"
 rand = "0.10"
 httparse = "1"
 socket2 = "0.6.5"
-if-addrs = "0.15.0"
+if-addrs = "0.16.0"
 http = "1.5.0"
 thiserror = "2"
 rustls = { version = "0.23.45", default-features = false, features = ["ring", "std", "tls12"], optional = true }
@@ -27,3 +34,6 @@ rustls = { version = "0.23.45", default-features = false, features = ["ring", "s
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[package.metadata.docs.rs]
+all-features = true

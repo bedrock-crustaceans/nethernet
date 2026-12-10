@@ -2,6 +2,13 @@
 name = "nethernet"
 version = "0.1.0"
 edition = "2024"
+readme = "../README.md"
+license = "Apache-2.0"
+authors = ["OmniacDev"]
+description = "Sans-io NetherNet: the WebRTC-based transport with LAN discovery and HTTP signaling"
+repository = "https://github.com/bedrock-crustaceans/nethernet"
+keywords = ["nethernet", "webrtc", "networking", "sans-io", "gamedev"]
+categories = ["network-programming", "game-development"]
 
 [dependencies]
 http.workspace = true

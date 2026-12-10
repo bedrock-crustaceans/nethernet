@@ -6,7 +6,7 @@ use p384::ecdsa::VerifyingKey as EcVerifyingKey;
 use rsa::pkcs1v15::{Signature, VerifyingKey};
 use rsa::sha2::Sha256;
 use rsa::signature::Verifier;
-use rsa::{BoxedUint, RsaPublicKey};
+use rsa::{BoxedUint, PublicKey};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
@@ -109,7 +109,7 @@ impl Jwk {
 
         let modulus = BoxedUint::from_be_slice_vartime(&decode(n)?);
         let exponent = BoxedUint::from_be_slice_vartime(&decode(e)?);
-        let key = RsaPublicKey::new(modulus, exponent)
+        let key = PublicKey::new(modulus, exponent)
             .map_err(|e| IdentityError::Untrusted(format!("invalid RSA key: {}", e)))?;
         let signature = Signature::try_from(signature)
             .map_err(|_| IdentityError::Untrusted("signature mismatch".to_string()))?;

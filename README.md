@@ -37,6 +37,15 @@ The WebRTC-based network protocol used in newer versions of Minecraft. It provid
 - Candidate inference for peers that gathered nothing a host on another network can reach
 - Connection limits and trusted proxies on the HTTP endpoint
 
+### Installation
+
+```toml
+[dependencies]
+nethernet = "0.1"          # sans-io core
+nethernet-tokio = "0.1"    # tokio client and server
+bevy-nethernet = "0.1"     # Bevy plugins
+```
+
 ### Usage
 
 To build the project:
