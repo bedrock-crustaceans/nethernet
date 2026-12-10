@@ -19,21 +19,21 @@ The WebRTC-based network protocol used in newer versions of Minecraft. It provid
 [rust_url]: https://rust-lang.org/
 
 [license_badge_url]: https://img.shields.io/github/license/bedrock-crustaceans/nethernet?style=flat-square
-[license_url]: LICENSE
+[license_url]: https://github.com/bedrock-crustaceans/nethernet/blob/main/LICENSE
 <!-- BADGES -->
 
 ### Crates
 
-- **[`nethernet`](nethernet)** - a pure sans-io implementation. It owns the wire formats, the identity assertions, the signaling state machines, and the WebRTC session itself (ICE, DTLS, SCTP, data channels, driven directly rather than through a generic peer connection), and performs no IO of its own, so it can be driven by any runtime.
-- **[`nethernet-tokio`](nethernet-tokio)** - an async tokio wrapper over the sans-io crate, exposing `NetherServer` and `NetherClient`.
-- **[`bevy-nethernet`](bevy-nethernet)** - a Bevy plugin wrapping the sans-io crate directly, for games that want to drive it from their own tick rather than through tokio.
+- **[`nethernet`](https://github.com/bedrock-crustaceans/nethernet/tree/main/nethernet)** - a pure sans-io implementation: wire formats, identity assertions, signaling, and the WebRTC session itself (ICE, DTLS, SCTP and data channels).
+- **[`nethernet-tokio`](https://github.com/bedrock-crustaceans/nethernet/tree/main/nethernet-tokio)** - an async tokio wrapper over the sans-io crate.
+- **[`bevy-nethernet`](https://github.com/bedrock-crustaceans/nethernet/tree/main/bevy-nethernet)** - a Bevy plugin wrapping the sans-io crate directly.
 
 ### Features
 
-- Secure communication over WebRTC (DTLS/SCTP)
+- Secure communication over WebRTC (DTLS and SCTP)
 - LAN server discovery, with retransmission of unanswered signals
 - Signaling over LAN discovery or over the HTTP endpoint of a dedicated server, as a client and as a server
-- Identity assertions: offers are validated against the fingerprints they carry, and answers are signed with the identity of the server
+- Identity assertions: offers are validated against the fingerprints they carry, and answers are signed with the server's identity
 - Candidate inference for peers that gathered nothing a host on another network can reach
 - Connection limits and trusted proxies on the HTTP endpoint
 
@@ -48,26 +48,44 @@ bevy-nethernet = "0.1"     # Bevy plugins
 
 ### Usage
 
-To build the project:
+Tokio LAN server:
 
-```bash
-cargo build --release
+```rust
+let signaling = LanSignaling::new(rand::random(), "0.0.0.0:7551".parse()?).await?;
+signaling.set_server_data(ServerData::new("My Server".into(), "My World".into()));
+
+let mut server = NetherServer::bind(signaling).await?;
+loop {
+    let AcceptedSession { session, mut reliable, .. } = server.accept().await?;
+    tokio::spawn(async move {
+        while let Ok(Some(packet)) = reliable.recv().await {
+            let _ = session.send(packet).await;
+        }
+    });
+}
 ```
 
-To run the examples:
+Tokio LAN client:
 
-```bash
-# NetherNet server
-cargo run --example server -p nethernet-tokio
+```rust
+let signaling = LanSignaling::new(rand::random(), "0.0.0.0:0".parse()?).await?;
+tokio::time::sleep(Duration::from_secs(3)).await;
 
-# NetherNet client
-cargo run --example client -p nethernet-tokio
+let servers = signaling.discover().await;
+let Some(network_id) = servers.keys().next().copied() else {
+    return Ok(());
+};
 
-# List the servers advertising themselves on the local network
-cargo run --example scanner -p nethernet-tokio
+let mut client = NetherClient::connect(signaling, network_id.to_string()).await?;
+client.send(Bytes::from_static(b"hello")).await?;
+let reply = client.recv().await?;
 ```
 
-### Serving the HTTP endpoint
+Bevy: see [`bevy-nethernet`](https://github.com/bedrock-crustaceans/nethernet/tree/main/bevy-nethernet).
+
+### Dedicated servers
+
+Dedicated servers are joined by signaling over HTTP:
 
 ```rust
 let signaling = HttpSignalingServer::bind(
@@ -80,33 +98,28 @@ let signaling = HttpSignalingServer::bind(
 )
 .await?;
 
-// Required for HTTP by default: NetherServer::bind_with fails with NetherError::IdentityRequired
-// without it, unless ConnectionConfig::allow_unsigned_answers is set.
 let identity = nethernet_tokio::util::identity::from_pem_or_create("identity.pem", "example.com").await?;
 let config = ConnectionConfig {
     identity: Some(Arc::new(identity)),
     ..Default::default()
 };
 
-let mut listener = NetherServer::bind_with(signaling, config).await?;
-let AcceptedSession { session, .. } = listener.accept().await?;
+let mut server = NetherServer::bind_with(signaling, config).await?;
+let AcceptedSession { session, .. } = server.accept().await?;
 ```
 
-Answers are signed with the identity in `ConnectionConfig::identity`, which
-`nethernet_tokio::util::identity::from_pem_or_create` loads from a PEM and creates on first
-use. Clients pin that key, so it should be kept between restarts, and **every answer must
-carry one** (guide section 5.2) - a vanilla client refuses the connection otherwise, whether
-signaling ran over HTTPS or plaintext HTTP, so an HTTP server refuses to start without one by
-default. A server that only serves non-vanilla clients, which do not verify answers, can opt out
-with `ConnectionConfig::allow_unsigned_answers`; an identity that is set still signs. It stays
-optional over LAN discovery. In `bevy-nethernet`, `NetherHttpServer::set_identity` is required
-the same way and joins are answered with 503 until it is called, unless
-`NetherHttpServer::allow_unsigned_answers(true)` opts out. Offers over
-HTTP are validated against `HttpSignalerConfig::token_trust` alone, and `ConnectionConfig::token_trust` applies only to offers over LAN discovery. It
-defaults to accepting any self-signed token while still binding it to the certificate the
-peer presents. `nethernet_tokio::util::jwks::Jwks::minecraft` fetches the keys needed to
-require a token issued by the Minecraft authorization service instead.
+Vanilla clients only accept answers signed by the server's identity, so HTTP signaling requires
+one: `from_pem_or_create` creates it on first use, and it should be kept between restarts, as
+clients pin its key.
 
-## License
+### Examples
 
-This project is licensed under the Apache License 2.0. See the [LICENSE](LICENSE) file for details.
+```bash
+cargo run -p nethernet-tokio --example server    # LAN server
+cargo run -p nethernet-tokio --example client    # LAN client
+cargo run -p nethernet-tokio --example scanner   # list servers on the local network
+```
+
+### License
+
+This project is licensed under the Apache License 2.0. See the [LICENSE](https://github.com/bedrock-crustaceans/nethernet/blob/main/LICENSE) file for details.

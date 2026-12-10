@@ -192,7 +192,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "bevy-nethernet"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bevy_app",
  "bevy_ecs",
@@ -1725,7 +1725,7 @@ dependencies = [
 
 [[package]]
 name = "nethernet"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes 0.9.4",
  "base64 0.23.1",
@@ -1748,7 +1748,7 @@ dependencies = [
 
 [[package]]
 name = "nethernet-tokio"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "futures",

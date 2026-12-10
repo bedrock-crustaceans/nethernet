@@ -11,6 +11,10 @@ pub mod http_client;
 pub mod http_server;
 pub mod server;
 
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
+
 pub mod prelude {
     pub use crate::client::{NetherClient, NetherClientEvent, NetherClientPlugin, NetherClientSet};
     pub use crate::http_client::{
