@@ -12,7 +12,7 @@ fn self_signed_pair() -> (Arc<ServerConfig>, Arc<ClientConfig>) {
     let issued =
         rcgen::generate_simple_self_signed(vec!["localhost".to_string(), "127.0.0.1".to_string()])
             .unwrap();
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
 
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(issued.signing_key.serialize_der()));
     let server = ServerConfig::builder_with_provider(provider.clone())

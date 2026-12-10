@@ -7,10 +7,10 @@ use std::sync::{Arc, Once};
 
 static PROVIDER: Once = Once::new();
 
-/// Installs ring as the process-wide rustls provider unless one already is; reqwest needs one.
+/// Installs aws-lc-rs as the process-wide rustls provider unless one already is; reqwest needs one.
 pub(crate) fn ensure_crypto_provider() {
     PROVIDER.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     });
 }
 

@@ -199,7 +199,7 @@ impl ClientTls {
     #[cfg(feature = "tls")]
     fn platform_config() -> Result<Arc<rustls::ClientConfig>, rustls::Error> {
         use rustls_platform_verifier::BuilderVerifierExt;
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let config = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()?
             .with_platform_verifier()?
