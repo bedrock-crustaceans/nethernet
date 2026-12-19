@@ -42,10 +42,14 @@ pub fn from_pem_bytes(certificate_chain: &[u8], private_key: &[u8]) -> Result<Ar
             .map_err(|e| NetherError::Other(format!("read private key: {}", e)))?
             .ok_or_else(|| NetherError::Other("the PEM holds no private key".to_string()))?;
 
-    let config = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(chain, key)
-        .map_err(|e| NetherError::Other(format!("build the TLS configuration: {}", e)))?;
+    let config = ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|e| NetherError::Other(format!("configure TLS protocol versions: {}", e)))?
+    .with_no_client_auth()
+    .with_single_cert(chain, key)
+    .map_err(|e| NetherError::Other(format!("build the TLS configuration: {}", e)))?;
 
     Ok(Arc::new(config))
 }
